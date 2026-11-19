@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cv-camera"
+version = "0.1.0"
+description = "Live camera video stream from EZVIZ RTSP (OpenCV)"
+requires-python = ">=3.11"
+dependencies = [
+    "opencv-python>=4.10",
+    "python-dotenv>=1.0",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+]
+
+[tool.setuptools]
+py-modules = ["stream"]
