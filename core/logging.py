@@ -47,7 +47,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _STANDARD_RECORD_ATTRS = frozenset(
     logging.LogRecord("", 0, "", 0, "", None, None).__dict__
-) | {"message", "asctime", "taskName"}
+) | {"message", "asctime", "taskName", "color_message"}
 
 
 def redact(text: str) -> str:
@@ -61,6 +61,8 @@ class SecretRedactionFilter(logging.Filter):
     """Scrub secrets from the fully formatted record message."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == "uvicorn.error":
+            record.name = "uvicorn"
         try:
             message = record.getMessage()
         except Exception:  # pragma: no cover - defensive, never block logging
@@ -162,7 +164,7 @@ def setup_logging(
     root.addHandler(handler)
 
     # Let uvicorn/httpx logs flow through the same redacting handler.
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "httpx"):
+    for name in ("uvicorn", "uvicorn.access", "httpx"):
         logging.getLogger(name).handlers.clear()
         logging.getLogger(name).propagate = True
 
