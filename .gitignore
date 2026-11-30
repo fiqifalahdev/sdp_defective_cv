@@ -13,4 +13,5 @@ build/
 *.mp4
 .DS_Store
 .opencode
+docs/
 docs/*
