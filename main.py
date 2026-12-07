@@ -1,8 +1,6 @@
 import asyncio
 import os
 import time
-import jwt
-from datetime import datetime, timedelta
 
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect, Security, Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -18,56 +16,34 @@ from contextlib import asynccontextmanager
 
 from fastapi import Request
 
-from core.camera_pipeline import CameraPipeline
-from provider.ffmpeg_capture import FfmpegCaptureService
+from core.cameras import CameraManager
 from core.config import get_settings
+from core.introspection import (
+    IntrospectionOutcome,
+    TokenIntrospector,
+    get_introspector,
+    set_introspector,
+)
 from core.logging import get_logger, setup_logging
+from provider.ffmpeg_capture import CaptureStatus
 
 settings = get_settings()
 setup_logging(settings)
 log = get_logger("cv_service")
 
-pipeline = CameraPipeline(settings)
-ffmpeg_capture = FfmpegCaptureService(
-    rtsp_url=settings.camera_rtsp_url,
-    storage_path=str(settings.capture_storage_path),
-    jpeg_quality=settings.jpeg_quality,
-    capture_fps=5,
-)
-
-# JWT Authentication
-jwt_secret = settings.cv_service_api_key.get_secret_value() if settings.cv_service_api_key else "super-secret-key"
-jwt_algorithm = "HS256"
-jwt_expire_hours = 24
-
-
-def create_jwt_token(data: dict, expires_delta: timedelta | None = None) -> str:
-    """Create a new JWT token."""
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.utcnow() + expires_delta
-    else:
-        expire = datetime.utcnow() + timedelta(hours=jwt_expire_hours)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, jwt_secret, algorithm=jwt_algorithm)
-    return encoded_jwt
+manager = CameraManager(settings)
 
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Security(HTTPBearer()),
 ) -> dict:
-    """Validate JWT token from Authorization header."""
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(token, jwt_secret, algorithms=[jwt_algorithm])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid authentication credentials")
-        return {"user_id": user_id}
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token has expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+    """Authorise via backend token introspection (the single authority)."""
+    decision = await get_introspector().introspect(credentials.credentials)
+    if decision.outcome is IntrospectionOutcome.ALLOWED:
+        return {"user_id": decision.subject}
+    if decision.is_unavailable:
+        raise HTTPException(status_code=503, detail="authentication service unavailable")
+    raise HTTPException(status_code=401, detail="Invalid authentication credentials")
 
 
 @asynccontextmanager
@@ -77,16 +53,21 @@ async def lifespan(_app: FastAPI):
         extra={
             "event": "service.starting",
             "env": settings.app_env,
-            "source": settings.redacted_camera_url,
+            "cameraCount": len(manager.specs),
         },
     )
-    pipeline.start()
-    ffmpeg_capture.start()
+    # Build before the pipeline starts. A construction failure is logged inside
+    # TokenIntrospector and degrades to fail-closed 503 responses, so health
+    # endpoints still come up.
+    introspector = TokenIntrospector(settings)
+    set_introspector(introspector)
+    manager.start_all()
     try:
         yield
     finally:
-        ffmpeg_capture.stop()
-        pipeline.stop()
+        manager.stop_all()
+        await introspector.aclose()
+        set_introspector(None)
         log.info("service stopped", extra={"event": "service.stopped"})
 
 
@@ -97,11 +78,9 @@ app = FastAPI(
 )
 
 
-def _require_camera(camera_id: str) -> None:
-    if camera_id != settings.camera_id:
-        raise HTTPException(status_code=404, detail=f"camera '{camera_id}' not found")
-
-
+# Health routes are deliberately public and must NOT gain auth dependencies or
+# call the backend introspection endpoint: FR-11 requires monitoring/load balancer
+# checks to keep answering while the backend is down. Do not "fix" this.
 @app.get("/internal/v1/health/live")
 def health_live() -> dict:
     return {"status": "alive"}
@@ -115,79 +94,99 @@ def health_ready() -> dict:
 @app.get("/internal/v1/health/status")
 def health_status() -> dict:
     return {
-        "serviceStatus": "ready" if pipeline.is_running else "degraded",
+        "serviceStatus": manager.service_status,
         "version": settings.service_version,
-        "cameras": [pipeline.snapshot()],
+        "cameras": manager.snapshots(),
     }
 
 
 @app.post("/internal/v1/cameras/{camera_id}/connect")
 def connect_camera(camera_id: str, user: dict = Depends(get_current_user)) -> dict:
-    _require_camera(camera_id)
-    started = pipeline.start()
+    session = manager.require(camera_id)
+    started = session.start()
+    if started and hasattr(session, "writer"):
+        session.writer.start()
     log.info(
         "connect requested",
         extra={"event": "camera.connect", "started": started},
     )
-    return {"cameraId": camera_id, "started": started, "camera": pipeline.snapshot()}
+    return {"cameraId": camera_id, "started": started, "camera": session.snapshot()}
 
 
 @app.post("/internal/v1/cameras/{camera_id}/disconnect")
 def disconnect_camera(camera_id: str, user: dict = Depends(get_current_user)) -> dict:
-    _require_camera(camera_id)
-    stopped = pipeline.stop()
+    session = manager.require(camera_id)
+    stopped = session.stop()
+    if stopped and hasattr(session, "writer"):
+        session.writer.stop()
     log.info(
         "disconnect requested",
         extra={"event": "camera.disconnect", "stopped": stopped},
     )
-    return {"cameraId": camera_id, "stopped": stopped, "camera": pipeline.snapshot()}
+    return {"cameraId": camera_id, "stopped": stopped, "camera": session.snapshot()}
 
 
 @app.post("/internal/v1/cameras/{camera_id}/reconnect")
 def reconnect_camera(camera_id: str, user: dict = Depends(get_current_user)) -> dict:
-    _require_camera(camera_id)
-    pipeline.restart()
+    session = manager.require(camera_id)
+    was_running = session.is_running if hasattr(session, "is_running") else False
+    if was_running:
+        session.stop()
+        if hasattr(session, "writer"):
+            session.writer.stop()
+    session.start()
+    if hasattr(session, "writer"):
+        session.writer.start()
     log.info("reconnect requested", extra={"event": "camera.reconnect"})
-    return {"cameraId": camera_id, "camera": pipeline.snapshot()}
+    return {"cameraId": camera_id, "camera": session.snapshot()}
 
 
 @app.get("/internal/v1/cameras/{camera_id}/status")
 def camera_status(camera_id: str, user: dict = Depends(get_current_user)) -> dict:
-    _require_camera(camera_id)
-    return pipeline.snapshot()
+    return manager.require(camera_id).snapshot()
 
 
 @app.get("/internal/v1/cameras/{camera_id}/frame.jpg")
 def camera_frame(camera_id: str, user: dict = Depends(get_current_user)) -> Response:
-    _require_camera(camera_id)
-    jpeg = pipeline.encode_jpeg()
+    jpeg = manager.require(camera_id).encode_jpeg()
     if jpeg is None:
         raise HTTPException(status_code=503, detail="no frame available")
     return Response(content=jpeg, media_type="image/jpeg")
 
 
+_CAPTURE_HTTP_ERRORS = {
+    CaptureStatus.NO_FRAME: (503, "no frame available for capture"),
+    CaptureStatus.QUEUE_FULL: (503, "capture queue saturated"),
+    CaptureStatus.RATE_LIMITED: (429, "capture rate limit exceeded"),
+    CaptureStatus.FAILED: (503, "capture_failed"),
+    CaptureStatus.DISABLED: (503, "capture disabled"),
+    CaptureStatus.DUPLICATE: (503, "duplicate frame"),
+    CaptureStatus.COOLDOWN: (503, "capture in cooldown"),
+    CaptureStatus.TIMEOUT: (503, "capture timeout"),
+}
+
+
 @app.post("/internal/v1/cameras/{camera_id}/capture")
 def capture_frame(camera_id: str, user: dict = Depends(get_current_user)) -> dict:
-    _require_camera(camera_id)
-    captured_path = ffmpeg_capture.capture_frame()
-    if captured_path is None:
-        raise HTTPException(status_code=503, detail="no frame available for capture")
+    session = manager.require(camera_id)
+    outcome = session.capture_manual()
+    if outcome.status in _CAPTURE_HTTP_ERRORS:
+        status, detail = _CAPTURE_HTTP_ERRORS[outcome.status]
+        raise HTTPException(status_code=status, detail=detail)
     log.info(
         "capture completed",
         extra={
             "event": "camera.capture",
-            "capturePath": captured_path,
             "cameraId": camera_id,
+            "captureId": outcome.capture_id,
         },
     )
     return {
         "cameraId": camera_id,
-        "capturePath": captured_path,
+        "captureId": outcome.capture_id,
+        "capturePath": outcome.relative_key,
         "status": "saved",
     }
-
-
-_ws_clients = 0
 
 
 @app.websocket("/internal/v1/cameras/{camera_id}/stream/ws")
@@ -198,64 +197,63 @@ async def camera_stream_ws(
     quality: int | None = None,
     token: str | None = None,
 ) -> None:
-    global _ws_clients
-
     await websocket.accept()
 
-    # Authenticate via JWT token in query parameter
+    # Authenticate the query-parameter token via backend introspection. This
+    # must complete before the viewer counter is incremented or a frame is sent.
     if not token:
         await websocket.send_json({"error": "missing authentication token"})
         await websocket.close(code=1008)
         return
 
-    try:
-        payload = jwt.decode(token, jwt_secret, algorithms=[jwt_algorithm])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            await websocket.send_json({"error": "invalid token"})
+    decision = await get_introspector().introspect(token)
+    if decision.outcome is not IntrospectionOutcome.ALLOWED:
+        # Uses the same decision-level classification as the HTTP dependency,
+        # so oversize/3xx INVALID_RESPONSE map to 1013 everywhere.
+        if decision.is_unavailable:
+            await websocket.send_json({"error": "authentication temporarily unavailable"})
+            await websocket.close(code=1013)
+        else:
+            await websocket.send_json({"error": "unauthorized"})
             await websocket.close(code=1008)
-            return
-    except jwt.ExpiredSignatureError:
-        await websocket.send_json({"error": "token has expired"})
-        await websocket.close(code=1008)
         return
-    except jwt.InvalidTokenError:
-        await websocket.send_json({"error": "invalid token"})
+
+    # Camera existence is checked only after auth, so an unknown id cannot be
+    # used as an authentication oracle.
+    try:
+        session = manager.require(camera_id)
+    except HTTPException:
+        await websocket.send_json({"error": "camera not found"})
         await websocket.close(code=1008)
         return
 
-    if camera_id != settings.camera_id:
-        await websocket.send_json({"error": f"camera '{camera_id}' not found"})
-        await websocket.close(code=1008)
-        return
-
-    if _ws_clients >= settings.max_preview_viewers:
+    if session.viewer_count >= session.viewer_cap:
         await websocket.send_json(
-            {"error": "too many viewers", "max": settings.max_preview_viewers}
+            {"error": "too many viewers", "max": session.viewer_cap}
         )
         await websocket.close(code=1013)
         return
 
-    rate = settings.preview_fps if fps is None else fps
+    rate = session.spec.preview_fps if fps is None else fps
     rate = max(1, min(rate, 60))
     interval = 1.0 / rate
     jpeg_quality = None if quality is None else max(1, min(quality, 100))
 
-    _ws_clients += 1
+    session.add_viewer()
     log.info(
         "ws stream opened",
         extra={
             "event": "camera.ws_opened",
             "cameraId": camera_id,
             "fps": rate,
-            "clients": _ws_clients,
+            "clients": session.viewer_count,
         },
     )
 
     try:
         while True:
             started = time.monotonic()
-            jpeg = pipeline.encode_jpeg(quality=jpeg_quality)
+            jpeg = session.encode_jpeg(quality=jpeg_quality)
             if jpeg is not None:
                 await websocket.send_bytes(jpeg)
             else:
@@ -278,7 +276,7 @@ async def camera_stream_ws(
         except Exception:
             pass
     finally:
-        _ws_clients -= 1
+        session.remove_viewer()
 
 
 if __name__ == "__main__":

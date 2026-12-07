@@ -64,9 +64,9 @@ CV Service Camera Pipeline → defect detection (blackhat/sobel) → if hole/den
 
 **Authentication Flow:**
 1. Admin logs into Backend API → receives JWT access token
-2. Client calls CV Service internal endpoints with `Authorization: Bearer <token>`
-3. CV Service validates token via HS256 using `cv_service_api_key`
-4. Health endpoints remain public for monitoring/load balancer checks
+2. Client calls CV Service internal endpoints with `Authorization: Bearer <token>` (WebSocket: `?token=<jwt>`)
+3. CV Service calls the backend introspection endpoint `POST {INTROSPECTION_BASE_URL}{INTROSPECTION_PATH}` (default `/introspect`) with `X-Service-Token` and `JWT-Token: Bearer <jwt>`. A token is authoritative only when the response is `success: true` with `data.active: true` and a non-empty `data.sub` (used as the user id). No local signature check is performed.
+4. Invalid/revoked tokens and malformed backend responses are fail-closed 401; backend unavailability (timeout, 5xx, 429, config error) is 503 for every camera route and WS 1013. Health endpoints remain public for monitoring/load balancer checks.
 
 ## 4. Requirements & Scope
 
@@ -122,28 +122,24 @@ CV Service Camera Pipeline → defect detection (blackhat/sobel) → if hole/den
 - Resolusi, FPS, dan interval capture dapat dikonfigurasi
 - Sistem harus dapat berjalan di jaringan lokal pabrik tanpa ketergantungan cloud
 
-## 4.5 FFmpeg Capture Service (New)
+## 4.5 FFmpeg Capture Service (R03: trigger-driven)
 
-**Separate service module for frame capture during RTSP streaming:**
+**Location:** `provider/ffmpeg_capture.py` — now `FrameCaptureWriter`, still separate from the detection pipeline.
 
-**Purpose:** Capture raw frames from RTSP stream while camera is actively streaming. Images captured are from raw stream (not pre-processed/calculated frames).
-
-**Location:** `provider/ffmpeg_capture.py` - separate module from main camera pipeline
+**Purpose:** Save the exact raw frame that caused an accepted hole/dent detection. It does **not** open its own RTSP connection: `cv2.VideoCapture` is constructed only by `FreshCameraStream`, once per camera. There is no interval/FPS capture path.
 
 **Key Features:**
-- Runs as independent process/thread during camera streaming
-- Captures frames at configurable FPS interval
-- Saves raw JPEG frames to persistent storage
-- Does NOT apply blackhat/sobel processing (pre-processing done separately in camera_pipeline)
-- Provides frame capture API: `capture_frame()` returns raw JPEG bytes
-- Supports start/stop control via internal API
-- Configurable: capture interval, JPEG quality, storage path
+- One writer thread per camera with a bounded queue (`CAPTURE_QUEUE_MAX`, default 4), a cooldown gate (default 5 s) and a `(streamEpoch, frameSeq)` dedup guard.
+- JPEG is encoded from the triggering `FramePacket.bgr` in the detector/pipeline thread, before annotation; the annotated preview is a different array.
+- Atomic write (temp file + `fsync` + `os.replace`) and a JSON sidecar with mm measurements; no URL, token or credential in either.
+- Counters for written / suppressed / dropped / failed triggers; every submitted trigger has a terminal counter.
+- Manual capture of the latest raw packet by the protected API route bypasses cooldown but respects the per-minute rate limit.
 
 **Data Flow:**
 ```
-RTSP Stream → FFmpeg Capture Service (raw frame extraction) → JPEG Storage → Metadata → Backend API
-                                    ↑
-                            Camera Pipeline (blackhat/sobel pre-processing separate)
+FreshCameraStream (1 RTSP handle/camera) → FramePacket
+        → SurfaceDetector (blackhat/sobel, mm gates) → accepted defect
+        → encode the SAME packet.bgr → FrameCaptureWriter → JPEG + JSON sidecar
 ```
 
 ### 4.1 In Scope — MVP (Updated)
@@ -157,31 +153,40 @@ RTSP Stream → FFmpeg Capture Service (raw frame extraction) → JPEG Storage �
 ### 5.1 Design Decisions
 
 **Authentication Design:**
-- JWT Bearer token via `Authorization: Bearer <token>` header
-- Secret key from `.env` `cv_service_api_key` using HS256 algorithm
-- Health endpoints public; all camera endpoints require valid token
-- WebSocket authentication via `?token=<jwt>` query parameter
+- JWT Bearer token via `Authorization: Bearer <token>` header (HTTP routes) or `?token=<jwt>` query parameter (WebSocket)
+- The backend introspection endpoint is the single authority: CV Service sends `X-Service-Token` + `JWT-Token: Bearer <jwt>` to `{INTROSPECTION_BASE_URL}{INTROSPECTION_PATH}` (default `/introspect`). A token is accepted only when the 200 response is `success: true`, `data` is an object, `data.active is true` and `data.sub` is a non-empty string (the user id); `message` is ignored and no top-level `active`/`sub` fallback exists. No local signature verification is performed.
+- Invalid/revoked tokens, malformed responses and malformed tokens fail closed with a generic 401 (WS 1008); backend unavailability is 503 (WS 1013) for **every** camera route — there is no read-only exception for `frame.jpg` or status.
+- Health endpoints are public and never call introspection (FR-11). `cv_service_api_key` is no longer an authorisation control; it is retained only for configuration backward compatibility.
+- Deployment runbook (WS token in query string): the reverse proxy must log only `$uri` (no query string) and must never log `Authorization`/`Cookie` headers. Prefer short-lived tokens; moving the token to `Sec-WebSocket-Protocol` is a follow-up round.
 
-**Camera Pipeline Design:**
-- Single RTSP reader per camera (no new connection per request)
-- FFmpeg Capture Service extracts raw frames independently from OpenCV pipeline
-- Preview and capture share same RTSP source but have separate frame processing paths
-- MJPEG preview endpoint for dashboard
-- Atomic JPEG capture to persistent storage via FFmpeg service
-- Blackhat/sobel pre-processing done in Camera Pipeline, NOT in FFmpeg Capture Service
+**Camera Pipeline Design (R03 — two-camera trial):**
+- One process owns a registry of exactly 2 cameras (top/bottom), extensible to N; one `CameraSession` per camera owns its reader, detector, writer, counters and viewer cap.
+- Exactly one `cv2.VideoCapture` per camera, created only by `FreshCameraStream`; capture and preview never open another handle.
+- Preview and capture use the same raw `FramePacket`; the JPEG is encoded from that packet before annotation, and the annotated preview is a separate array.
+- Blackhat/sobel pre-processing and mm measurement live in `SurfaceDetector`; the capture writer never runs detection.
+- Physical gates are constant: hole diameter ≥ 1 mm, dent short extent ≥ 4 mm, dent long extent ≤ 50 mm (holes are not capped). Hole and dent minima are separate constants (`HOLE_MIN_DIAMETER_MM`, `MIN_DEFECT_MM`); changing the hole gate does not move the dent thresholds or the 4 mm calibration-resolution safety rule. Each camera has its own validated px/mm calibration; production fails closed without real calibration.
+- MJPEG preview endpoint for dashboard; atomic JPEG capture with sidecar to persistent storage.
+- All camera routes still require backend introspection; health routes stay public.
 
 **Data Flow:**
 ```
-RTSP Stream
-       ↓
-Camera Pipeline (OpenCV) → blackhat/sobel pre-processing → defect detection
-       ↓
-FFmpeg Capture Service → raw JPEG frames → storage → metadata → Backend API
-       ↑
-   preview MJPEG endpoint
+RTSP Stream (cam-top)  → CameraSession(top)    → SurfaceDetector(cal A) ─┐
+RTSP Stream (cam-bottom) → CameraSession(bottom) → SurfaceDetector(cal B) ─┤
+                                                                          ├─ trigger → same packet.bgr → FrameCaptureWriter → JPEG + sidecar
+                                                                          └─ annotated frame → protected frame.jpg / WS preview
 
 Operator → Backend API (JWT auth) → CV Service internal endpoints
 ```
+
+**Calibration protocol (field engineer, one-off per camera):**
+1. Mount and focus; lock exposure / white balance / gain; stream at the production resolution and `process_width`.
+2. Photograph a steel ruler lying in the sheet plane at crest and valley depth; measure ≥ 500 mm of ruler pixels at left / centre / right in the processed frame. Record each position in `calibration.positions_mm`.
+3. Compute `px_per_mm` at every position. Spread `max/min ≤ 1.10` → one global scale; `1.10–1.20` → global scale plus zone map; `> 1.20` → zone map required (production startup fails without it).
+4. Record `method`, `validated_at` and `process_width_at_calibration`; it must equal the camera's `process_width`.
+5. If `4 mm × px_per_mm < 4 px`, production startup fails; `< 6 px` warns. Re-validate after any mount, lens, resolution or `process_width` change.
+6. Assumptions: locally planar surface near-perpendicular to the optical axis; lens distortion small inside the ROI; locked exposure/focus/zoom; motion blur does not shorten a defect below its true size.
+
+No real px/mm values ship with the code. `test_only: true` values exist solely for local-video tests and are rejected in production.
 
 ### 5.2 Risks
 

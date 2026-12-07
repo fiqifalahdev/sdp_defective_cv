@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import sys
+import traceback
 import uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -35,10 +36,24 @@ capture_id_ctx: ContextVar[str | None] = ContextVar("capture_id", default=None)
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # rtsp://user:password@host -> rtsp://user:***@host
     (re.compile(r"(?P<scheme>rtsps?://[^:/@\s]+:)[^@\s]+(?P<rest>@)"), r"\g<scheme>***\g<rest>"),
+    # Authorization: Bearer <jwt> -> Authorization: Bearer ***
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*"), "Bearer ***"),
+    # Raw JWT in a URL / exception string -> ***
+    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{0,}"), "***"),
+    # Service-token headers may contain spaces; mask the whole value (bounded),
+    # not just the first whitespace-delimited word as the generic pattern does.
+    (
+        re.compile(
+            r"(?i)\b(x-service-token|x-auth-token|jwt-token)"
+            r"([\"']?\s*[:=]\s*[\"']?)([^\r\n\"',;}]{1,512})"
+        ),
+        r"\1\2***",
+    ),
     # password=..., "token": ..., api-key: ...
     (
         re.compile(
-            r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret|authorization)"
+            r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret|authorization|"
+            r"x-service-token|x-auth-token|jwt-token)"
             r"([\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+"
         ),
         r"\1\2***",
@@ -51,10 +66,52 @@ _STANDARD_RECORD_ATTRS = frozenset(
 
 
 def redact(text: str) -> str:
-    """Mask RTSP credentials and secret-like key/value pairs."""
+    """Mask RTSP credentials and secret-like key/value pairs (idempotent)."""
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def _redact_record_args(args):
+    """Redact string log arguments before any formatter can consume them."""
+    if isinstance(args, dict):
+        return {
+            key: redact(value) if isinstance(value, str) else value
+            for key, value in args.items()
+        }
+    if isinstance(args, tuple):
+        return tuple(redact(value) if isinstance(value, str) else value for value in args)
+    return redact(args) if isinstance(args, str) else args
+
+
+class RedactingLogRecord(logging.LogRecord):
+    """Redact at the record level so every formatter sees safe material.
+
+    Uvicorn's default ``Config.configure_logging()`` re-applies ``dictConfig``,
+    replacing the root-filtered handlers with unfiltered ones and setting
+    ``uvicorn.access.propagate = False``. Redacting the record protects both
+    ``record.getMessage()`` (used by Uvicorn's ``AccessFormatter.format``) and
+    ``record.args`` (used directly by its ``formatMessage`` for the request
+    line), regardless of which handlers Uvicorn installs.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.args = _redact_record_args(self.args)
+        if self.exc_info:
+            # Pre-render a redacted traceback. Formatters reuse record.exc_text
+            # instead of calling their own formatException, including Uvicorn's.
+            self.exc_text = redact("".join(traceback.format_exception(*self.exc_info)))
+
+    def getMessage(self) -> str:
+        return redact(super().getMessage())
+
+
+class RedactingFormatter(logging.Formatter):
+    """Defence in depth: also redact exception text produced by formatException."""
+
+    def formatException(self, ei) -> str:
+        return redact(super().formatException(ei))
 
 
 class SecretRedactionFilter(logging.Filter):
@@ -95,7 +152,7 @@ def _extra_fields(record: logging.LogRecord) -> dict[str, Any]:
     return extras
 
 
-class JsonFormatter(logging.Formatter):
+class JsonFormatter(RedactingFormatter):
     """Render one JSON object per log line with the PRD's required fields."""
 
     def __init__(self, service: str = "cv-service", version: str = "", env: str = "") -> None:
@@ -121,7 +178,7 @@ class JsonFormatter(logging.Formatter):
         return redact(json.dumps(payload, default=str, ensure_ascii=False))
 
 
-class TextFormatter(logging.Formatter):
+class TextFormatter(RedactingFormatter):
     """Human-readable line for local development."""
 
     def format(self, record: logging.LogRecord) -> str:
@@ -143,6 +200,10 @@ def setup_logging(
     settings = settings or get_settings()
     if json_output is None:
         json_output = settings.app_env in {"staging", "production"}
+
+    # Redact at creation time as well as at the handler: Uvicorn's default
+    # logging config replaces handlers and disables propagation at startup.
+    logging.setLogRecordFactory(RedactingLogRecord)
 
     handler = logging.StreamHandler(stream or sys.stdout)
     handler.addFilter(SecretRedactionFilter())
@@ -167,6 +228,11 @@ def setup_logging(
     for name in ("uvicorn", "uvicorn.access", "httpx"):
         logging.getLogger(name).handlers.clear()
         logging.getLogger(name).propagate = True
+
+    # httpx/httpcore emit request/response headers at DEBUG, including both
+    # tokens. Keep them at WARNING regardless of the configured LOG_LEVEL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:
