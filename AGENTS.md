@@ -164,7 +164,7 @@ FreshCameraStream (1 RTSP handle/camera) → FramePacket
 - Exactly one `cv2.VideoCapture` per camera, created only by `FreshCameraStream`; capture and preview never open another handle.
 - Preview and capture use the same raw `FramePacket`; the JPEG is encoded from that packet before annotation, and the annotated preview is a separate array.
 - Blackhat/sobel pre-processing and mm measurement live in `SurfaceDetector`; the capture writer never runs detection.
-- Physical gates are constant: hole diameter ≥ 1 mm, dent short extent ≥ 4 mm, dent long extent ≤ 50 mm (holes are not capped). Hole and dent minima are separate constants (`HOLE_MIN_DIAMETER_MM`, `MIN_DEFECT_MM`); changing the hole gate does not move the dent thresholds or the 4 mm calibration-resolution safety rule. Each camera has its own validated px/mm calibration; production fails closed without real calibration.
+- Physical gates are constant: hole diameter ≥ 0.4 mm, dent short extent ≥ 4 mm, dent long extent ≤ 50 mm (holes are not capped). Hole and dent minima are separate constants (`HOLE_MIN_DIAMETER_MM`, `MIN_DEFECT_MM`); changing the hole gate does not move the dent thresholds or the 4 mm calibration-resolution safety rule. Each camera has its own validated px/mm calibration; production fails closed without real calibration. The 0.4 mm hole gate is a measurement floor, not proven imaging sensitivity: at typical full-width scales a 0.4 mm hole is sub-pixel and cannot reach the black-hat measurement; the empirical segmentation floor must be verified with labelled real frames.
 - MJPEG preview endpoint for dashboard; atomic JPEG capture with sidecar to persistent storage.
 - All camera routes still require backend introspection; health routes stay public.
 

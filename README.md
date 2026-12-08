@@ -1,69 +1,139 @@
-# CV Camera Stream
+# CV Camera Defect Detection Service
 
-Menampilkan video live dari kamera EZVIZ (RTSP) pakai OpenCV.
-Satu file, satu alur: **buka stream → tampilkan jendela video → keluar dengan `q`**.
+FastAPI service untuk membaca stream RTSP, mendeteksi lubang/cekung, menampilkan
+preview, dan menyimpan frame pemicu sebagai JPEG beserta metadata JSON.
 
-## Cara pakai
+## Alur kerja
+
+```text
+FreshCameraStream (satu pembaca RTSP per kamera)
+  -> FramePacket
+  -> SurfaceDetector (black-hat/sobel dan pengukuran mm)
+  -> deteksi diterima
+  -> FrameCaptureWriter (JPEG mentah + sidecar JSON)
+```
+
+`FrameCaptureWriter` tidak membuka RTSP atau menjalankan proses FFmpeg. Pembaca
+RTSP dimiliki `FreshCameraStream`; writer menyimpan frame yang dikirim pipeline.
+Capture otomatis hanya terjadi saat deteksi diterima, bukan berdasarkan interval.
+
+## Menyiapkan service
+
+Perlu Python 3.11 atau lebih baru. Di PowerShell:
 
 ```powershell
-# sekali saja: buat venv + install dependensi
 python -m venv .venv
-.\.venv\Scripts\python -m pip install -e .
-
-# jalankan
-.\.venv\Scripts\python stream.py
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+Copy-Item .env.example .env
 ```
 
-Jendela video langsung muncul. Tekan **`q`** untuk keluar.
+Isi `.env` sebelum menjalankan service. Minimal, tentukan:
 
-Kalau stream putus, script otomatis coba sambung ulang tiap 2 detik.
+- `INTROSPECTION_SERVICE_TOKEN` dan URL backend pada `INTROSPECTION_BASE_URL`.
+- Untuk production, `INTROSPECTION_BASE_URL` wajib memakai `https://`.
+- Sumber kamera. Untuk production, gunakan `CAMERAS_CONFIG_JSON` berisi dua
+  kamera dengan `view` `top` dan `bottom`.
+- `CAPTURE_STORAGE_PATH` yang menunjuk ke penyimpanan persisten.
 
-## Konfigurasi
+Skema `CAMERAS_CONFIG_JSON` tersedia sebagai komentar di `.env.example`.
+Production perlu nilai kalibrasi `px_per_mm` yang diukur pada pemasangan kamera,
+dan `process_width_at_calibration` harus sama dengan `process_width`. Jangan
+gunakan `test_only: true` atau nilai contoh sebagai kalibrasi production.
+Lihat protokol kalibrasi di `AGENTS.md`.
 
-Edit `.env` (salin dari `.env.example`):
+Untuk smoke test development satu kamera, konfigurasi legacy juga tersedia:
 
 ```text
-CAMERA_RTSP_URL=rtsp://admin:KODE_VERIFIKASI@IP_KAMERA:554/ch1/main
+APP_ENV=development
+INTROSPECTION_SERVICE_TOKEN=<service-token-dari-backend>
+CAMERA_ID=cam-top
+CAMERA_RTSP_URL=rtsp://admin:<kode-verifikasi>@<ip-kamera>:554/ch1/main
+CAMERA_EXPECTED_COUNT=1
+CAPTURE_STORAGE_PATH=./captures
 ```
 
-- Password = **kode verifikasi 6 huruf di label kamera**, bukan password akun EZVIZ.
-- RTSP harus aktif di aplikasi EZVIZ: Settings → LAN Live View → kamera →
-  Local Service Settings → RTSP.
+Mode legacy memakai kalibrasi test-only bawaan. Mode ini hanya untuk development,
+bukan untuk memvalidasi ukuran cacat atau menjalankan production. Jangan commit
+`.env`, URL RTSP berisi kredensial, atau token.
 
-Kandidat URL (coba berurutan di VLC dulu):
+RTSP harus diaktifkan dari aplikasi kamera. Untuk EZVIZ H3c, URL yang umum diuji
+di VLC:
 
 ```text
-rtsp://admin:{kode}@{ip}:554/ch1/main
-rtsp://admin:{kode}@{ip}:554/h264/ch1/main/av_stream
-rtsp://admin:{kode}@{ip}:554/h264_stream
-rtsp://admin:{kode}@{ip}:554/Streaming/Channels/101
+rtsp://admin:<kode-verifikasi>@<ip-kamera>:554/ch1/main
+rtsp://admin:<kode-verifikasi>@<ip-kamera>:554/h264/ch1/main/av_stream
+rtsp://admin:<kode-verifikasi>@<ip-kamera>:554/h264_stream
+rtsp://admin:<kode-verifikasi>@<ip-kamera>:554/Streaming/Channels/101
 ```
 
-## R03 — dua kamera, deteksi mm, capture trigger
+Password adalah kode verifikasi pada label kamera, bukan password akun EZVIZ.
 
-Satu proses mengelola dua kamera (`top` dan `bottom`) lewat `CAMERAS_CONFIG_JSON`.
-Skema dan batas kalibrasi ada di `.env.example`; nilai `px_per_mm` **harus**
-diukur di lapangan (lihat protokol di `AGENTS.md`). Konfigurasi produksi tanpa
-kalibrasi nyata gagal saat startup — sengaja, agar gates lubang 1 mm / dent 4 mm/50 mm tidak
-mengukur skala palsu.
+## Menjalankan dan memeriksa
 
 ```powershell
-# verifikasi lokal (tanpa kamera, memakai test-only calibration)
-.\.venv\Scripts\python.exe -m pytest tests -q
-.\.venv\Scripts\python.exe -m compileall -q core provider main.py
+.\.venv\Scripts\python.exe main.py
+```
 
-# benchmark offline dua sumber video (tidak membuktikan akurasi kamera nyata)
+Service berjalan pada `APP_HOST` dan `APP_PORT` (default port `8001`). Pipeline
+kamera dimulai saat aplikasi startup dan mencoba reconnect jika stream terputus.
+
+Health routes publik, tidak memerlukan JWT:
+
+```text
+GET http://localhost:8001/internal/v1/health/live
+GET http://localhost:8001/internal/v1/health/ready
+GET http://localhost:8001/internal/v1/health/status
+```
+
+Semua route kamera memerlukan JWT dari Backend API. CV Service memeriksa token
+ke endpoint introspection backend; token hanya diterima jika backend menyatakan
+token aktif dan mengembalikan subject pengguna.
+
+| Method | Route | Fungsi |
+|---|---|---|
+| POST | `/internal/v1/cameras/{camera_id}/connect` | Mulai kamera |
+| POST | `/internal/v1/cameras/{camera_id}/disconnect` | Hentikan kamera |
+| POST | `/internal/v1/cameras/{camera_id}/reconnect` | Sambungkan ulang |
+| GET | `/internal/v1/cameras/{camera_id}/status` | Status kamera dan capture |
+| GET | `/internal/v1/cameras/{camera_id}/frame.jpg` | Ambil frame preview terbaru |
+| POST | `/internal/v1/cameras/{camera_id}/capture` | Simpan frame terbaru secara manual |
+| WebSocket | `/internal/v1/cameras/{camera_id}/stream/ws?token={jwt}` | Preview stream |
+
+Contoh request HTTP berautentikasi di PowerShell:
+
+```powershell
+$token = "<jwt-dari-backend>"
+Invoke-RestMethod `
+  -Uri "http://localhost:8001/internal/v1/cameras/cam-top/status" `
+  -Headers @{ Authorization = "Bearer $token" }
+```
+
+Token WebSocket dikirim melalui query parameter. Reverse proxy harus menghindari
+pencatatan query string dan header `Authorization`/`Cookie` agar token tidak
+masuk access log. Gunakan token berumur pendek.
+
+## Capture dan batas deteksi
+
+Capture otomatis menyimpan JPEG dari frame mentah yang sama dengan frame
+pemicu, sebelum anotasi preview. File JPEG dan sidecar JSON ditulis atomik ke
+`CAPTURE_STORAGE_PATH`, dikelompokkan per kamera dan tanggal. Capture manual
+tersedia melalui route yang dilindungi JWT, dengan rate limit.
+
+Gate pengukuran lubang adalah **0.4 mm**. Gate cekung tetap 4 mm minimum dan
+50 mm maksimum; aturan resolusi kalibrasi tetap berbasis cacat 4 mm. Gate 0.4 mm
+bukan bukti bahwa kamera dapat melihat lubang sekecil itu: pada skala sekitar
+1.95 px/mm, 0.4 mm lebih kecil dari satu pixel. Sensitivitas nyata perlu
+divalidasi dengan gambar berlabel dan ukuran ruler untuk tiap kamera, zona,
+serta kondisi pencahayaan.
+
+## Test dan benchmark lokal
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests -q
+.\.venv\Scripts\python.exe -m compileall -q core provider main.py tests
 .\.venv\Scripts\python.exe tests\manual_r03_benchmark.py --frames 60
 ```
 
-Capture hanya terjadi saat deteksi lubang/cekung diterima, dari frame mentah
-yang sama yang dibaca detector. Tidak ada capture berkala/FPS. Semua endpoint
-kamera tetap memerlukan JWT yang di-introspect backend; health publik.
-
-## Catatan
-
-- Kode ini juga bisa membuka file video biasa (`.avi`/`.mp4`) — isi `rtsp_url`
-  pada entri `CAMERAS_CONFIG_JSON` dengan path file untuk coba-coba tanpa kamera.
-- Password tidak pernah dicetak ke layar (di-mask jadi `***`).
-- Pasang reverse proxy supaya hanya `$uri` yang dicatat (tanpa query string)
-  dan header `Authorization`/`Cookie` tidak pernah masuk log akses.
+Benchmark memakai video sintetis secara default, atau video lokal dari variabel
+`R03_BENCH_TOP_VIDEO` dan `R03_BENCH_BOTTOM_VIDEO`. Hasilnya bukan bukti akurasi
+deteksi pada kamera production.

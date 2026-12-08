@@ -1,7 +1,7 @@
 """Millimetre-based detection parameters, measurement and trigger gates.
 
 The physical gates are module constants on purpose: a configuration edit cannot
-weaken them. ``HOLE_MIN_DIAMETER_MM`` (1 mm) is the hole diameter gate;
+weaken them. ``HOLE_MIN_DIAMETER_MM`` (0.4 mm) is the hole diameter gate;
 ``MIN_DEFECT_MM`` (4 mm) is the dent short-extent gate and the reference used by
 the candidate shape filters and the reported ``minDefectMm`` threshold;
 ``DENT_MAX_EXTENT_MM`` (50 mm) is the dent-only cap. ``hole_max_mm`` and the
@@ -23,7 +23,7 @@ from core.calibration import Calibration
 if TYPE_CHECKING:  # avoids a cameras <-> detection cycle at import time
     from core.cameras import CameraSpec
 
-HOLE_MIN_DIAMETER_MM = 1.0
+HOLE_MIN_DIAMETER_MM = 0.4
 MIN_DEFECT_MM = 4.0
 DENT_MAX_EXTENT_MM = 50.0
 # cv2.minAreaRect works in float32: a nominal boundary contour measures slightly
@@ -55,7 +55,7 @@ class DetectionParams:
     bh_thresh: int
     hole_min_area_px: int
     # Pre-filter floor for black-hat contours (which shrink relative to the
-    # physical disk). It tracks the 1 mm hole gate so a candidate at the
+    # physical disk). It tracks the 0.4 mm hole gate so a candidate at the
     # physical minimum can reach the minAreaRect measurement.
     hole_candidate_min_area_px: int
     hole_max_area_px: int
@@ -123,7 +123,7 @@ def build_params(spec: "CameraSpec", calibration: Calibration) -> DetectionParam
         hole_min_circ=0.45,
         # Preserve the candidate shape filter (reject hairline folds) while
         # allowing a physically valid 12 mm hole. Kept on the 4 mm reference:
-        # this is a segmentation heuristic, not the 1 mm diameter gate.
+        # this is a segmentation heuristic, not the 0.4 mm diameter gate.
         hole_max_aspect=max(2.5, spec.hole_max_mm / MIN_DEFECT_MM),
         dent_blur=3,
         dent_var_win_px=next_odd(round(spec.dent_var_win_mm * scale)),
@@ -228,7 +228,7 @@ def measure_contour(
 def hole_reject_reason(
     diameter_mm: float, area_px: float, params: DetectionParams
 ) -> str | None:
-    """Hole gate: only the 1 mm minimum applies; no 50 mm cap here."""
+    """Hole gate: only the 0.4 mm minimum applies; no 50 mm cap here."""
     if diameter_mm < HOLE_MIN_DIAMETER_MM - _MM_EPS:
         return "holeTooSmall"
     if area_px > params.hole_max_area_px:
