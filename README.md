@@ -10,7 +10,7 @@ FreshCameraStream (satu pembaca RTSP per kamera)
   -> FramePacket
   -> SurfaceDetector (black-hat/sobel dan pengukuran mm)
   -> deteksi diterima
-  -> FrameCaptureWriter (JPEG mentah + sidecar JSON)
+  -> FrameCaptureWriter (JPEG resolusi asli dengan penanda cacat + sidecar JSON)
 ```
 
 `FrameCaptureWriter` tidak membuka RTSP atau menjalankan proses FFmpeg. Pembaca
@@ -114,10 +114,13 @@ masuk access log. Gunakan token berumur pendek.
 
 ## Capture dan batas deteksi
 
-Capture otomatis menyimpan JPEG dari frame mentah yang sama dengan frame
-pemicu, sebelum anotasi preview. File JPEG dan sidecar JSON ditulis atomik ke
-`CAPTURE_STORAGE_PATH`, dikelompokkan per kamera dan tanggal. Capture manual
-tersedia melalui route yang dilindungi JWT, dengan rate limit.
+Capture otomatis menyimpan frame pemicu sebagai JPEG beresolusi asli, dengan
+lingkaran merah untuk lubang dan kotak oranye untuk cekung. Capture manual
+menggunakan frame terakhir yang selesai diproses beserta hasil deteksinya. Jika
+tidak ada cacat yang diterima pada frame tersebut, JPEG disimpan tanpa penanda.
+File JPEG dan sidecar JSON ditulis atomik ke `CAPTURE_STORAGE_PATH`,
+dikelompokkan per kamera dan tanggal. Route capture manual dilindungi JWT dan
+menerapkan rate limit.
 
 Gate pengukuran lubang adalah **0.4 mm**. Gate cekung tetap 4 mm minimum dan
 50 mm maksimum; aturan resolusi kalibrasi tetap berbasis cacat 4 mm. Gate 0.4 mm
@@ -125,6 +128,27 @@ bukan bukti bahwa kamera dapat melihat lubang sekecil itu: pada skala sekitar
 1.95 px/mm, 0.4 mm lebih kecil dari satu pixel. Sensitivitas nyata perlu
 divalidasi dengan gambar berlabel dan ukuran ruler untuk tiap kamera, zona,
 serta kondisi pencahayaan.
+
+### Notifikasi email melalui Mailpit
+
+Untuk mengirim notifikasi setelah JPEG berhasil disimpan, isi `.env`:
+
+```text
+CAPTURE_EMAIL_ENABLED=true
+CAPTURE_EMAIL_SMTP_HOST=127.0.0.1
+CAPTURE_EMAIL_SMTP_PORT=1025
+CAPTURE_EMAIL_FROM=cv-service@example.test
+CAPTURE_EMAIL_TO=inspection@example.test
+```
+
+Pisahkan beberapa alamat penerima dengan koma. Restart CV Service setelah
+mengubah konfigurasi. Buka inbox Mailpit di `http://localhost:8025`.
+
+Capture otomatis dan manual sama-sama mengirim satu email berisi lampiran
+JPEG yang tersimpan, ID kamera, dan waktu capture. Jika ada deteksi, email juga
+memuat jenis dan ukuran cacat. Worker email terpisah menyimpan antrean di
+`CAPTURE_STORAGE_PATH/.email-outbox` dan mencoba kembali setiap lima detik saat
+SMTP bermasalah. Pertahankan file JPEG selama notifikasinya masih mengantre.
 
 ## Test dan benchmark lokal
 

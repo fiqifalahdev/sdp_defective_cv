@@ -241,6 +241,14 @@ class Settings(BaseSettings):
     capture_min_free_mb: int = Field(default=256, ge=0)
     calibration_min_px_per_4mm: float = Field(default=4.0, gt=0)
 
+    # --- Capture email via SMTP (Mailpit for local development) ---
+    capture_email_enabled: bool = False
+    capture_email_smtp_host: str = "127.0.0.1"
+    capture_email_smtp_port: int = Field(default=1025, ge=1, le=65535)
+    capture_email_smtp_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    capture_email_from: str = "cv-service@example.test"
+    capture_email_to: str = "inspection@example.test"
+
     # --- Frame / preview / rate limits ---
     frame_stale_after_seconds: float = Field(default=2.0, gt=0)
     preview_fps: int = Field(default=10, gt=0)

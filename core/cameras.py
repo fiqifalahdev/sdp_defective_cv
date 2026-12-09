@@ -23,6 +23,7 @@ from core.config import Settings, derive_camera_specs
 from core.detection import DetectionResult, build_params
 from core.frame import FramePacket
 from core.logging import camera_id_ctx, get_logger, redact
+from provider.capture_email import CaptureEmailNotifier
 from provider.ffmpeg_capture import (
     CaptureOutcome,
     CaptureStatus,
@@ -96,6 +97,7 @@ class CameraSession:
         settings: Settings,
         detector: SurfaceDetector | None = None,
         writer: FrameCaptureWriter | None = None,
+        email_notifier: CaptureEmailNotifier | None = None,
     ) -> None:
         self.spec = spec
         self.settings = settings
@@ -112,6 +114,7 @@ class CameraSession:
             rate_limit_per_minute=settings.capture_rate_limit_per_minute,
             service_version=settings.service_version,
             enabled=settings.capture_trigger_enabled,
+            email_notifier=email_notifier,
         )
 
         self._stop_event = threading.Event()
@@ -134,7 +137,7 @@ class CameraSession:
         self._frame_width = 0
         self._frame_height = 0
         self._annotated_frame = None
-        self._last_packet: FramePacket | None = None
+        self._last_processed: tuple[FramePacket, DetectionResult, tuple[int, int]] | None = None
         self._window_created = False
         self._window_name = f"Camera {spec.id}"
         self._counters = {
@@ -299,6 +302,7 @@ class CameraSession:
             last_seq = packet.frame_seq
 
             resized = self._rescale(packet.bgr)
+            processed_shape = resized.shape[:2]
             result = self._detector.detect(resized)
             annotated = self._detector.render(resized, result)
 
@@ -306,7 +310,7 @@ class CameraSession:
                 self._annotated_frame = annotated
                 self._last_frame_at = datetime.now(timezone.utc)
                 self._frame_height, self._frame_width = annotated.shape[:2]
-                self._last_packet = packet  # exact packet, not a re-read
+                self._last_processed = (packet, result, processed_shape)
 
             with self._state_lock:
                 self._last_frame_seq = packet.frame_seq
@@ -317,9 +321,8 @@ class CameraSession:
                     self._counters["triggersTotal"] += 1
 
             if result.triggered and self.settings.capture_trigger_enabled:
-                # Encode the SAME raw packet before any annotation, in this
-                # thread. No second VideoCapture and no later frame is used.
-                jpeg = encode_jpeg(packet.bgr, self.spec.jpeg_quality)
+                capture = self._detector.render_capture(packet.bgr, result, processed_shape)
+                jpeg = encode_jpeg(capture, self.spec.jpeg_quality)
                 if jpeg:
                     self._writer.submit(
                         jpeg, self._metadata(packet, result), automatic=True
@@ -368,20 +371,19 @@ class CameraSession:
 
     def capture_manual(self) -> CaptureOutcome:
         with self._frame_lock:
-            packet = self._last_packet
-        if packet is None:
+            latest = self._last_processed
+        if latest is None:
             return CaptureOutcome(CaptureStatus.NO_FRAME, reason="no_frame")
-        metadata = {
-            "cameraId": self.spec.id,
-            "view": self.spec.view,
-            "trigger": {"reason": "manual", "thresholds": {"minDefectMm": 4.0, "dentMaxExtentMm": 50.0}},
-            "defects": [],
-            "calibration": self.spec.calibration.to_status(),
-            "pairing": None,
-            "service": {"version": self.settings.service_version},
+        packet, result, processed_shape = latest
+        capture = self._detector.render_capture(packet.bgr, result, processed_shape)
+        metadata = self._metadata(packet, result)
+        metadata["trigger"]["reason"] = "manual"
+        metadata["calibration"] = {
+            **self.spec.calibration.to_status(),
+            "fallbacks": result.fallbacks,
         }
         return self._writer.capture_now(
-            packet, metadata, timeout=self.settings.capture_manual_timeout_seconds
+            packet, metadata, timeout=self.settings.capture_manual_timeout_seconds, bgr=capture
         )
 
     def snapshot(self) -> dict:
@@ -490,11 +492,16 @@ class CameraManager:
         self._settings = settings
         self._log = get_logger("camera_manager")
         specs = derive_camera_specs(settings)
+        self._email_notifier = (
+            CaptureEmailNotifier(settings) if settings.capture_email_enabled else None
+        )
         self._specs = tuple(specs)
         self._sessions: dict[str, CameraSession | _BrokenSession] = {}
         for spec in specs:
             try:
-                self._sessions[spec.id] = CameraSession(spec, settings)
+                self._sessions[spec.id] = CameraSession(
+                    spec, settings, email_notifier=self._email_notifier
+                )
             except Exception as exc:
                 self._log.error(
                     "camera session construction failed",
@@ -525,6 +532,8 @@ class CameraManager:
         return "degraded"
 
     def start_all(self) -> None:
+        if self._email_notifier is not None:
+            self._email_notifier.start()
         for session in self._sessions.values():
             session.start()
             session.writer.start() if isinstance(session, CameraSession) else None
@@ -534,6 +543,8 @@ class CameraManager:
             session.stop()
             if isinstance(session, CameraSession):
                 session.writer.stop()
+        if self._email_notifier is not None:
+            self._email_notifier.stop()
 
     def viewer_count(self, camera_id: str) -> int:
         return self.require(camera_id).viewer_count
