@@ -126,20 +126,20 @@ CV Service Camera Pipeline → defect detection (blackhat/sobel) → if hole/den
 
 **Location:** `provider/ffmpeg_capture.py` — now `FrameCaptureWriter`, still separate from the detection pipeline.
 
-**Purpose:** Save the exact raw frame that caused an accepted hole/dent detection. It does **not** open its own RTSP connection: `cv2.VideoCapture` is constructed only by `FreshCameraStream`, once per camera. There is no interval/FPS capture path.
+**Purpose:** Save the exact frame that caused an accepted hole/dent detection, at source resolution with defect markings. `cv2.VideoCapture` is constructed only by `FreshCameraStream`, once per camera. There is no interval/FPS capture path.
 
 **Key Features:**
 - One writer thread per camera with a bounded queue (`CAPTURE_QUEUE_MAX`, default 4), a cooldown gate (default 5 s) and a `(streamEpoch, frameSeq)` dedup guard.
-- JPEG is encoded from the triggering `FramePacket.bgr` in the detector/pipeline thread, before annotation; the annotated preview is a different array.
+- The pipeline draws the accepted defect markings on a source-resolution copy of the triggering `FramePacket.bgr` and encodes that copy as JPEG. The preview uses a separate processed array.
 - Atomic write (temp file + `fsync` + `os.replace`) and a JSON sidecar with mm measurements; no URL, token or credential in either.
 - Counters for written / suppressed / dropped / failed triggers; every submitted trigger has a terminal counter.
-- Manual capture of the latest raw packet by the protected API route bypasses cooldown but respects the per-minute rate limit.
+- Manual capture uses the latest processed packet and its matching detections. The protected API route bypasses cooldown but respects the per-minute rate limit.
 
 **Data Flow:**
 ```
 FreshCameraStream (1 RTSP handle/camera) → FramePacket
         → SurfaceDetector (blackhat/sobel, mm gates) → accepted defect
-        → encode the SAME packet.bgr → FrameCaptureWriter → JPEG + JSON sidecar
+        → mark the same frame at source resolution → FrameCaptureWriter → JPEG + JSON sidecar
 ```
 
 ### 4.1 In Scope — MVP (Updated)
@@ -162,7 +162,7 @@ FreshCameraStream (1 RTSP handle/camera) → FramePacket
 **Camera Pipeline Design (R03 — two-camera trial):**
 - One process owns a registry of exactly 2 cameras (top/bottom), extensible to N; one `CameraSession` per camera owns its reader, detector, writer, counters and viewer cap.
 - Exactly one `cv2.VideoCapture` per camera, created only by `FreshCameraStream`; capture and preview never open another handle.
-- Preview and capture use the same raw `FramePacket`; the JPEG is encoded from that packet before annotation, and the annotated preview is a separate array.
+- Preview and capture use the same raw `FramePacket`. The capture JPEG contains defect markings at source resolution, and the preview uses a separate processed array.
 - Blackhat/sobel pre-processing and mm measurement live in `SurfaceDetector`; the capture writer never runs detection.
 - Physical gates are constant: hole diameter ≥ 0.4 mm, dent short extent ≥ 4 mm, dent long extent ≤ 50 mm (holes are not capped). Hole and dent minima are separate constants (`HOLE_MIN_DIAMETER_MM`, `MIN_DEFECT_MM`); changing the hole gate does not move the dent thresholds or the 4 mm calibration-resolution safety rule. Each camera has its own validated px/mm calibration; production fails closed without real calibration. The 0.4 mm hole gate is a measurement floor, not proven imaging sensitivity: at typical full-width scales a 0.4 mm hole is sub-pixel and cannot reach the black-hat measurement; the empirical segmentation floor must be verified with labelled real frames.
 - MJPEG preview endpoint for dashboard; atomic JPEG capture with sidecar to persistent storage.
@@ -173,7 +173,7 @@ FreshCameraStream (1 RTSP handle/camera) → FramePacket
 ```
 RTSP Stream (cam-top)  → CameraSession(top)    → SurfaceDetector(cal A) ─┐
 RTSP Stream (cam-bottom) → CameraSession(bottom) → SurfaceDetector(cal B) ─┤
-                                                                          ├─ trigger → same packet.bgr → FrameCaptureWriter → JPEG + sidecar
+                                                                          ├─ trigger → marked source frame → FrameCaptureWriter → JPEG + sidecar
                                                                           └─ annotated frame → protected frame.jpg / WS preview
 
 Operator → Backend API (JWT auth) → CV Service internal endpoints
@@ -233,4 +233,4 @@ No real px/mm values ship with the code. `test_only: true` values exist solely f
 - Kamera dapat di-ping dari PC dan TCP port 554 terbuka
 - Hal tersebut membuktikan keterjangkauan jaringan/port, bukan keberhasilan decoding RTSP
 - Validasi RTSP stream menjadi acceptance test Phase 1
-- FFmpeg service separate dari OpenCV pipeline untuk captured frames raw
+- Capture writer terpisah dari pipeline OpenCV yang menandai frame

@@ -1,8 +1,8 @@
 """Trigger-driven frame capture writer (R03).
 
-This module no longer opens an RTSP connection. It encodes the raw frame that
-produced a detection and writes it atomically with a sidecar. There is no
-interval/FPS capture path: no JPEG is written without a submitted trigger.
+This module writes capture JPEGs and sidecars using atomic file replacement.
+Every capture starts with a submitted trigger. The camera session handles the
+stream, detection, and markings.
 """
 
 from __future__ import annotations
@@ -23,9 +23,11 @@ from enum import StrEnum
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from core.frame import FramePacket
 from core.logging import get_logger, redact
+from provider.capture_email import CaptureEmailNotifier
 
 _CAMERA_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MIB = 1024 * 1024
@@ -67,7 +69,7 @@ class _CaptureItem:
 
 
 def encode_jpeg(bgr, quality: int) -> bytes | None:
-    """Encode a raw frame once, at the trigger point."""
+    """Encode a BGR image as JPEG."""
     ok, buffer = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok or buffer is None or buffer.size == 0:
         return None
@@ -90,6 +92,7 @@ class FrameCaptureWriter:
         rate_limit_per_minute: int = 30,
         service_version: str = "0.1.0",
         enabled: bool = True,
+        email_notifier: CaptureEmailNotifier | None = None,
     ) -> None:
         if not _CAMERA_ID_RE.fullmatch(camera_id):
             raise ValueError("camera id contains disallowed characters")
@@ -105,6 +108,7 @@ class FrameCaptureWriter:
         self.rate_limit_per_minute = rate_limit_per_minute
         self.service_version = service_version
         self.enabled = enabled
+        self._email_notifier = email_notifier
 
         self._log = get_logger("capture_writer")
         self._queue: queue.Queue[_CaptureItem] = queue.Queue(maxsize=queue_max)
@@ -227,12 +231,17 @@ class FrameCaptureWriter:
         return CaptureOutcome(CaptureStatus.SUBMITTED)
 
     def capture_now(
-        self, packet: FramePacket | None, metadata: dict, timeout: float = 2.0
+        self,
+        packet: FramePacket | None,
+        metadata: dict,
+        timeout: float = 2.0,
+        *,
+        bgr: np.ndarray | None = None,
     ) -> CaptureOutcome:
-        """Manual capture of the latest raw packet; bypasses cooldown."""
+        """Save a manual capture with the packet's identity, bypassing cooldown."""
         if packet is None:
             return CaptureOutcome(CaptureStatus.NO_FRAME, reason="no_frame")
-        jpeg = encode_jpeg(packet.bgr, self.jpeg_quality)
+        jpeg = encode_jpeg(packet.bgr if bgr is None else bgr, self.jpeg_quality)
         if jpeg is None:
             return CaptureOutcome(CaptureStatus.FAILED, reason="encode_failed")
         outcome = self.submit(jpeg, {**packet.to_metadata(), **metadata}, automatic=False)
@@ -402,6 +411,13 @@ class FrameCaptureWriter:
             self._counters["written"] += 1
             self._last_capture_at = timestamp.isoformat()
             self._last_capture_error = None
+        if self._email_notifier is not None:
+            self._email_notifier.enqueue(
+                capture_id, relative_key, self.camera_id, timestamp,
+                automatic=item.automatic,
+                trigger=sidecar.get("trigger", {}),
+                defects=sidecar.get("defects", []),
+            )
         self._finish(item, CaptureOutcome(
             CaptureStatus.SAVED, capture_id=capture_id, relative_key=relative_key
         ))

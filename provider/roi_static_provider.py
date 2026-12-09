@@ -385,12 +385,29 @@ class SurfaceDetector:
             np.copyto(roi_area, illuminated[..., None], where=(roi > 0)[..., None])
         cv2.rectangle(output, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
+        visual = self._visualizer(output, result, (x1, y1), mask=roi)
+        return visual.annotate()
+
+    def render_capture(
+        self, frame: np.ndarray, result: DetectionResult, processed_shape: tuple[int, int]
+    ) -> np.ndarray:
+        """Draw accepted defects at source resolution without mutating the input."""
+        if not result.defects:
+            return frame
+
+        height, width = frame.shape[:2]
+        processed_height, processed_width = processed_shape
+        x, y, _, _ = self._roi_rect(processed_shape)
+        visual = self._visualizer(frame, result, (x, y))
+        return visual.annotate(
+            defects_only=True, scale=(width / processed_width, height / processed_height)
+        )
+
+    @staticmethod
+    def _visualizer(frame, result: DetectionResult, offset, mask=None) -> VisualizeProvider:
         holes = [d.to_metadata() for d in result.defects if d.type == "hole"]
         dents = [d.to_metadata() for d in result.defects if d.type == "dent"]
-        visual = VisualizeProvider(
-            bgr=output, holes=holes, dents=dents, mask=roi, offset=(x1, y1)
-        )
-        return visual.annotate()
+        return VisualizeProvider(bgr=frame, holes=holes, dents=dents, offset=offset, mask=mask)
 
     def render_single_frame(self, frame: np.ndarray, result: DetectionResult | None = None) -> np.ndarray:
         """Backward-compatible name for the annotated-only render path."""

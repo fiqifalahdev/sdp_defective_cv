@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.calibration import Calibration, CalibrationZone
@@ -61,7 +68,9 @@ class CalibrationZoneModel(BaseModel):
 
     @field_validator("rect")
     @classmethod
-    def _valid_rect(cls, value: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    def _valid_rect(
+        cls, value: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float]:
         x1, y1, x2, y2 = value
         if not any(0.0 <= v <= 1.0 for v in value):
             raise ValueError("zone rect values must be normalised 0..1")
@@ -180,7 +189,7 @@ class CameraSpecModel(BaseModel):
 
 class Settings(BaseSettings):
     """Runtime configuration for the CV Service.
-       Env var names are matched case-insensitively (``APP_PORT`` -> ``app_port``). Unknown variables are ignored so unrelated env vars do not break startup.
+    Env var names are matched case-insensitively (``APP_PORT`` -> ``app_port``). Unknown variables are ignored so unrelated env vars do not break startup.
     """
 
     model_config = SettingsConfigDict(
@@ -206,7 +215,7 @@ class Settings(BaseSettings):
     backend_timeout_seconds: float = Field(default=5.0, gt=0)
 
     # --- Backend token introspection (CV Service -> Backend API) ---
-    introspection_base_url: str = "http://localhost:3000"
+    introspection_base_url: str = "https://api-mobile.sumberdjajaperkasa.my.id"
     introspection_path: str = "/introspect"
     introspection_service_token: SecretStr
     introspection_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
@@ -240,6 +249,14 @@ class Settings(BaseSettings):
     capture_manual_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     capture_min_free_mb: int = Field(default=256, ge=0)
     calibration_min_px_per_4mm: float = Field(default=4.0, gt=0)
+
+    # --- Capture email via SMTP (Mailpit for local development) ---
+    capture_email_enabled: bool = False
+    capture_email_smtp_host: str = "127.0.0.1"
+    capture_email_smtp_port: int = Field(default=1025, ge=1, le=65535)
+    capture_email_smtp_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    capture_email_from: str = "cv-service@example.test"
+    capture_email_to: str = "inspection@example.test"
 
     # --- Frame / preview / rate limits ---
     frame_stale_after_seconds: float = Field(default=2.0, gt=0)
@@ -297,9 +314,13 @@ class Settings(BaseSettings):
         if len(cleaned) > 512:
             raise ValueError("introspection_base_url must be <= 512 characters")
         if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-            raise ValueError("introspection_base_url must not contain whitespace or control characters")
+            raise ValueError(
+                "introspection_base_url must not contain whitespace or control characters"
+            )
         if not cleaned.startswith(("http://", "https://")):
-            raise ValueError("introspection_base_url must start with http:// or https://")
+            raise ValueError(
+                "introspection_base_url must start with http:// or https://"
+            )
         try:
             parts = urlsplit(cleaned)
         except ValueError as exc:
@@ -309,7 +330,9 @@ class Settings(BaseSettings):
         if "@" in cleaned or parts.username is not None or parts.password is not None:
             raise ValueError("introspection_base_url must not contain credentials")
         if parts.query or parts.fragment:
-            raise ValueError("introspection_base_url must not contain a query or fragment")
+            raise ValueError(
+                "introspection_base_url must not contain a query or fragment"
+            )
         return cleaned
 
     @field_validator("introspection_path")
@@ -323,7 +346,9 @@ class Settings(BaseSettings):
         if "//" in cleaned or "?" in cleaned or "#" in cleaned:
             raise ValueError("introspection_path must not contain '//', '?' or '#'")
         if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-            raise ValueError("introspection_path must not contain whitespace or control characters")
+            raise ValueError(
+                "introspection_path must not contain whitespace or control characters"
+            )
         if not _INTROSPECTION_PATH_RE.fullmatch(cleaned):
             raise ValueError("introspection_path contains disallowed characters")
         return cleaned
@@ -373,9 +398,7 @@ class Settings(BaseSettings):
                 "rtsp_reconnect_max_seconds must be >= rtsp_reconnect_initial_seconds"
             )
         if self.heuristic_ng_score < self.heuristic_uncertain_score:
-            raise ValueError(
-                "heuristic_ng_score must be >= heuristic_uncertain_score"
-            )
+            raise ValueError("heuristic_ng_score must be >= heuristic_uncertain_score")
         if self.camera_max_count < self.camera_expected_count:
             raise ValueError("camera_max_count must be >= camera_expected_count")
         return self
@@ -383,14 +406,20 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _check_introspection_policy(self) -> "Settings":
         if self.introspection_fail_mode == "open" and self.app_env != "development":
-            raise ValueError("introspection_fail_mode='open' is allowed only in development")
-        if self.app_env == "production" and not self.introspection_base_url.startswith("https://"):
+            raise ValueError(
+                "introspection_fail_mode='open' is allowed only in development"
+            )
+        if self.app_env == "production" and not self.introspection_base_url.startswith(
+            "https://"
+        ):
             raise ValueError("introspection_base_url must use https:// in production")
         allowed = self._parse_allowed_hosts
         if allowed:
             host = urlsplit(self.introspection_base_url).hostname or ""
             if host.lower() not in allowed:
-                raise ValueError("introspection_base_url host is not in introspection_allowed_hosts")
+                raise ValueError(
+                    "introspection_base_url host is not in introspection_allowed_hosts"
+                )
         return self
 
     # --- Convenience helpers ---
@@ -411,12 +440,17 @@ class Settings(BaseSettings):
     @property
     def is_rtsp(self) -> bool:
         """True when the legacy camera source is an RTSP stream (not a file)."""
-        return bool(self.camera_rtsp_url and self.camera_rtsp_url.startswith(("rtsp://", "rtsps://")))
+        return bool(
+            self.camera_rtsp_url
+            and self.camera_rtsp_url.startswith(("rtsp://", "rtsps://"))
+        )
 
     @property
     def redacted_camera_url(self) -> str:
         """Legacy camera URL with the password masked, safe for logs."""
-        return _RTSP_CREDENTIALS_RE.sub(r"\g<scheme>***\g<rest>", self.camera_rtsp_url or "")
+        return _RTSP_CREDENTIALS_RE.sub(
+            r"\g<scheme>***\g<rest>", self.camera_rtsp_url or ""
+        )
 
     @property
     def is_production(self) -> bool:
@@ -447,7 +481,7 @@ def derive_camera_specs(settings: Settings) -> tuple:
         if not settings.detect_holes or not settings.detect_dents:
             _config_log.warning(
                 "DETECT_HOLES/DETECT_DENTS are ignored when CAMERAS_CONFIG_JSON is set; "
-                "set detect_holes/detect_dents in each camera's \"detection\" block instead",
+                'set detect_holes/detect_dents in each camera\'s "detection" block instead',
                 extra={
                     "event": "camera.config.detect_env_ignored",
                     "detectHoles": settings.detect_holes,
@@ -471,7 +505,12 @@ def derive_camera_specs(settings: Settings) -> tuple:
                     "view": "top",
                     "rtsp_url": settings.camera_rtsp_url,
                     "process_width": settings.process_width,
-                    "roi": {"x1": 0.10, "y1": 0.05, "x2": 0.90, "y2": 0.90}, # Set Width and Height of ROI
+                    "roi": {
+                        "x1": 0.10,
+                        "y1": 0.05,
+                        "x2": 0.90,
+                        "y2": 0.90,
+                    },  # Set Width and Height of ROI
                     "calibration": {
                         "px_per_mm": 1.95,
                         "process_width_at_calibration": settings.process_width,
@@ -490,10 +529,14 @@ def derive_camera_specs(settings: Settings) -> tuple:
             )
         ]
     else:
-        raise ValueError("no camera configured: set CAMERAS_CONFIG_JSON (or legacy camera settings in development)")
+        raise ValueError(
+            "no camera configured: set CAMERAS_CONFIG_JSON (or legacy camera settings in development)"
+        )
 
     if len(models) > settings.camera_max_count:
-        raise ValueError(f"at most {settings.camera_max_count} cameras are allowed in this trial")
+        raise ValueError(
+            f"at most {settings.camera_max_count} cameras are allowed in this trial"
+        )
     if len(models) != settings.camera_expected_count:
         message = (
             f"expected {settings.camera_expected_count} cameras, got {len(models)}"
@@ -520,7 +563,9 @@ def derive_camera_specs(settings: Settings) -> tuple:
             )
             if settings.app_env == "production":
                 raise ValueError(message)
-            _config_log.warning(message, extra={"event": "calibration.resolution_marginal"})
+            _config_log.warning(
+                message, extra={"event": "calibration.resolution_marginal"}
+            )
         elif floor_px < 6.0:
             _config_log.warning(
                 f"camera {model.id}: 4 mm measures only {floor_px:.2f} px",
