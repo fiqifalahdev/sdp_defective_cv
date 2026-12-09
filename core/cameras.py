@@ -409,6 +409,8 @@ class CameraSession:
                     "holesTotal": self._counters["holesTotal"],
                     "dentsTotal": self._counters["dentsTotal"],
                     "triggersTotal": self._counters["triggersTotal"],
+                    "detectHoles": self.spec.detect_holes,
+                    "detectDents": self.spec.detect_dents,
                 },
                 "capture": self._writer.snapshot(),
             }
@@ -449,7 +451,10 @@ class _BrokenSession:
             "streamEpoch": 0, "lastFrameSeq": 0, "reconnectCount": 0,
             "error": self._error,
             "calibration": {"mode": "unavailable", "degraded": True},
-            "detection": {"holesTotal": 0, "dentsTotal": 0, "triggersTotal": 0},
+            "detection": {
+                "holesTotal": 0, "dentsTotal": 0, "triggersTotal": 0,
+                "detectHoles": None, "detectDents": None,
+            },
             "capture": {"enabled": False, "written": 0, "queueDepth": 0},
         }
 

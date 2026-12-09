@@ -444,6 +444,16 @@ def derive_camera_specs(settings: Settings) -> tuple:
     if raw:
         data = json.loads(raw)
         models = [CameraSpecModel.model_validate(item) for item in data]
+        if not settings.detect_holes or not settings.detect_dents:
+            _config_log.warning(
+                "DETECT_HOLES/DETECT_DENTS are ignored when CAMERAS_CONFIG_JSON is set; "
+                "set detect_holes/detect_dents in each camera's \"detection\" block instead",
+                extra={
+                    "event": "camera.config.detect_env_ignored",
+                    "detectHoles": settings.detect_holes,
+                    "detectDents": settings.detect_dents,
+                },
+            )
     elif legacy:
         if settings.app_env in ("production", "staging"):
             raise ValueError(
@@ -467,6 +477,10 @@ def derive_camera_specs(settings: Settings) -> tuple:
                         "process_width_at_calibration": settings.process_width,
                         "method": "legacy-test-only-placeholder",
                         "test_only": True,
+                    },
+                    "detection": {
+                        "detect_holes": settings.detect_holes,
+                        "detect_dents": settings.detect_dents,
                     },
                     "jpeg_quality": settings.jpeg_quality,
                     "preview_fps": settings.preview_fps,
