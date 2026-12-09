@@ -167,6 +167,7 @@ FreshCameraStream (1 RTSP handle/camera) → FramePacket
 - Physical gates are constant: hole diameter ≥ 0.4 mm, dent short extent ≥ 4 mm, dent long extent ≤ 50 mm (holes are not capped). Hole and dent minima are separate constants (`HOLE_MIN_DIAMETER_MM`, `MIN_DEFECT_MM`); changing the hole gate does not move the dent thresholds or the 4 mm calibration-resolution safety rule. Each camera has its own validated px/mm calibration; production fails closed without real calibration. The 0.4 mm hole gate is a measurement floor, not proven imaging sensitivity: at typical full-width scales a 0.4 mm hole is sub-pixel and cannot reach the black-hat measurement; the empirical segmentation floor must be verified with labelled real frames.
 - MJPEG preview endpoint for dashboard; atomic JPEG capture with sidecar to persistent storage.
 - All camera routes still require backend introspection; health routes stay public.
+- Detector enablement (`detect_holes`/`detect_dents`) is configuration, never a gate change: per camera via the `detection` block of `CAMERAS_CONFIG_JSON`, globally via `DETECT_HOLES`/`DETECT_DENTS` on the legacy development-only single-camera path. The 0.4 mm / 4 mm / 50 mm gates stay in `core/detection.py`. A holes-only deployment deliberately loses dent recall; it is a trial mode, reverted with one env line.
 
 **Data Flow:**
 ```

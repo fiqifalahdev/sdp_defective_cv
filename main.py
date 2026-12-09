@@ -54,6 +54,14 @@ async def lifespan(_app: FastAPI):
             "event": "service.starting",
             "env": settings.app_env,
             "cameraCount": len(manager.specs),
+            "detectors": [
+                {
+                    "cameraId": s.id,
+                    "detectHoles": s.detect_holes,
+                    "detectDents": s.detect_dents,
+                }
+                for s in manager.specs
+            ],
         },
     )
     # Build before the pipeline starts. A construction failure is logged inside
