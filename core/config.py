@@ -216,6 +216,7 @@ class Settings(BaseSettings):
 
     # --- Backend token introspection (CV Service -> Backend API) ---
     introspection_base_url: str = "https://api-mobile.sumberdjajaperkasa.my.id"
+    # introspection_base_url: str = "http://localhost:3000"
     introspection_path: str = "/introspect"
     introspection_service_token: SecretStr
     introspection_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
